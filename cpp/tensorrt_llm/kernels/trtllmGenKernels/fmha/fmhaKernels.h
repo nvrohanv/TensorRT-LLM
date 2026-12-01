@@ -242,20 +242,11 @@ public:
         int32_t ctaDim = 512;
         FmhaOptions options;
         FmhaOptionsFromArgs optionsFromArgs;
-        parseOptionsFromRunnerParams(params, options);
-        options.mCudaArch = intToCudaArch(mSM);
-        normalizeFmhaOptions(options);
-
-        FmhaAutoTuner autoTuner(options, optionsFromArgs, params.mMultiProcessorCount);
-        std::tie(options, optionsFromArgs, ctaDim) = autoTuner.selectKernel();
-        // Check if the options are valid or not.
-        checkFmhaOptions(options, optionsFromArgs);
-        // Update the options if needed.
-        updateFmhaOptions(options, optionsFromArgs);
+        std::tie(options, optionsFromArgs, ctaDim) = selectFmhaOptions(params);
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
         // dimension.
-        computeNumCtas(options, params.mMultiProcessorCount);
+        computeNumCtasWithinScratch(options, params.mMultiProcessorCount);
 
         if (shouldUseNvrtc(options))
         {
@@ -265,8 +256,8 @@ public:
 
         // Check if a precompiled cubin exists for this configuration (same lookup as run()).
         // If not, return (false, info) so the dispatcher can fall back to unfused MHA like on main.
-        algoFilterForCubinPath(options);
-        auto [hashId, info] = lookupHashFromFmhaOptions(options);
+        algoFilterForCubinPath(options, params.mIsCascadePrefix);
+        auto [hashId, info] = lookupHashFromFmhaOptions(options, /*allowsGroupingFallback=*/!params.mIsCascadePrefix);
 
         if (mFunctions.find(hashId) == mFunctions.end())
         {
@@ -278,9 +269,12 @@ public:
         return std::make_pair(true, info);
     }
 
-    void algoFilterForCubinPath(FmhaOptions& options) const
+    void algoFilterForCubinPath(FmhaOptions& options, bool isCascadePrefix) const
     {
-        if (!isContextKernel(options.mFmhaKernelType) && options.mMaskType == TrtllmGenAttentionMaskType::Dense)
+        // The generation cubins are exported as causal spec-decoding kernels, so a dense generation kernel is looked
+        // up as causal. The cascade prefix kernel is the exception: its cubins are dense.
+        if (!isContextKernel(options.mFmhaKernelType) && options.mMaskType == TrtllmGenAttentionMaskType::Dense
+            && !isCascadePrefix)
         {
             options.mMaskType = TrtllmGenAttentionMaskType::Causal;
         }
@@ -297,16 +291,11 @@ public:
         int32_t ctaDim = 512;
         FmhaOptions options;
         FmhaOptionsFromArgs optionsFromArgs;
-        parseOptionsFromRunnerParams(params, options);
-        options.mCudaArch = intToCudaArch(mSM);
-        normalizeFmhaOptions(options);
+        std::tie(options, optionsFromArgs, ctaDim) = selectFmhaOptions(params);
 
-        FmhaAutoTuner autoTuner(options, optionsFromArgs, params.mMultiProcessorCount);
-        std::tie(options, optionsFromArgs, ctaDim) = autoTuner.selectKernel();
-        // Check if the options are valid or not.
-        checkFmhaOptions(options, optionsFromArgs);
-        // Update the options if needed.
-        updateFmhaOptions(options, optionsFromArgs);
+        // The merge of the prefix and suffix outputs needs the softmax stats.
+        TLLM_CHECK_WITH_INFO(!params.mIsCascadePrefix || params.softmaxStatsPtr != nullptr,
+            "The cascade prefix kernel requires softmaxStatsPtr.");
 
         if (isVariableWindowMask(options.mMaskType))
         {
@@ -328,7 +317,7 @@ public:
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
         // dimension.
-        auto [numCtasX, numCtasY, numCtasZ] = computeNumCtas(options, params.mMultiProcessorCount);
+        auto [numCtasX, numCtasY, numCtasZ] = computeNumCtasWithinScratch(options, params.mMultiProcessorCount);
 
         // Set the launch grid size.
         tg::CudaRunner::Grid grid{numCtasX, numCtasY, numCtasZ};
@@ -343,7 +332,7 @@ public:
         }
 
         FmhaData fmhaData;
-        setFmhaData(params, options, fmhaData);
+        setFmhaData(params, options, getNumPartialRows(options, numCtasX, numCtasY, numCtasZ), fmhaData);
 
         if (shouldUseNvrtc(options))
         {
@@ -362,8 +351,9 @@ public:
         }
         else
         {
-            algoFilterForCubinPath(options);
-            auto [hashId, info] = lookupHashFromFmhaOptions(options);
+            algoFilterForCubinPath(options, params.mIsCascadePrefix);
+            auto [hashId, info]
+                = lookupHashFromFmhaOptions(options, /*allowsGroupingFallback=*/!params.mIsCascadePrefix);
 
             // load from cubin
             auto const findIter = mFunctions.find(hashId);
@@ -508,11 +498,13 @@ private:
     // Hash used to look up the cubin for the autotuner-selected options. Prefer the exact
     // groupsTokensHeadsQ variant; if only the other variant was exported, use it instead (the
     // pre-existing behavior, when groupsTokensHeadsQ was not part of the hash and the cubin-side
-    // value was used). Returns the exact hash when neither variant exists.
-    std::pair<uint64_t, std::string> lookupHashFromFmhaOptions(FmhaOptions const& options) const
+    // value was used). Returns the exact hash when neither variant exists or allowsGroupingFallback is false
+    // (the cascade prefix kernel must group tokens and heads).
+    std::pair<uint64_t, std::string> lookupHashFromFmhaOptions(
+        FmhaOptions const& options, bool allowsGroupingFallback) const
     {
         auto [hashId, info] = hashFromFmhaOptions(options);
-        if (mFunctions.find(hashId) == mFunctions.end())
+        if (allowsGroupingFallback && mFunctions.find(hashId) == mFunctions.end())
         {
             FmhaOptions altOptions = options;
             altOptions.mGroupsTokensHeadsQ = !options.mGroupsTokensHeadsQ;
@@ -698,7 +690,58 @@ private:
         return std::make_tuple(qPtr, kPtr, vPtr);
     }
 
-    void setFmhaData(RunnerParams const& params, FmhaOptions const& options, FmhaData& fmhaData) const
+    // The number of rows of the multiCtasKv scratch space that callers reserve per SM: multiCtasKvScratchPtr holds
+    // mMultiProcessorCount * kMultiCtasKvRowsPerSm rows of partial stats (float2) followed by as many rows of partial
+    // O (headDimV elements of 2 bytes), see AttentionOp::getFmhaMultiCtasKvScratchSize.
+    static constexpr int64_t kMultiCtasKvRowsPerSm = 256;
+
+    // The number of partial-result rows that the gmem multiCtasKv reduction stores to the scratch space: one
+    // tileSizeQ * numInstsQ block per CTA, rounded up to 32 rows to keep the partialO buffer 256B-aligned.
+    static int64_t getNumPartialRows(FmhaOptions const& options, int32_t numCtasX, int32_t numCtasY, int32_t numCtasZ)
+    {
+        if (!isGmemReduction(options.mMultiCtasKvMode) && !isGmemReductionWithSeparateKernel(options.mMultiCtasKvMode))
+        {
+            return 0;
+        }
+        int64_t const numRows{
+            static_cast<int64_t>(numCtasX) * numCtasY * numCtasZ * options.mTileSizeQ * options.mNumInstsQ};
+        return (numRows + 31) / 32 * 32;
+    }
+
+    // Compute the grid, keeping the partial results of the gmem multiCtasKv reduction within the scratch space. The
+    // E2M1-KV split that fills the tail wave launches more CTAs than SMs, so cap the KV split when the partial rows
+    // would not fit.
+    std::tuple<int32_t, int32_t, int32_t> computeNumCtasWithinScratch(
+        FmhaOptions& options, int32_t multiProcessorCount) const
+    {
+        // computeNumCtas updates the options (e.g. disables the multiCtasKv mode), so keep the input for a retry.
+        FmhaOptions const initialOptions{options};
+        auto numCtas = computeNumCtas(options, multiProcessorCount);
+        auto const [numCtasX, numCtasY, numCtasZ] = numCtas;
+        int64_t const numPartialRows{getNumPartialRows(options, numCtasX, numCtasY, numCtasZ)};
+        int64_t const maxNumPartialRows{kMultiCtasKvRowsPerSm * multiProcessorCount};
+        if (numPartialRows <= maxNumPartialRows)
+        {
+            return numCtas;
+        }
+        // The partial rows of one KV split (mMaxNumCtasKv is the selected split).
+        int64_t const numPartialRowsPerSplit{static_cast<int64_t>(numCtasX) * numCtasY * numCtasZ
+            / options.mMaxNumCtasKv * options.mTileSizeQ * options.mNumInstsQ};
+        int64_t const maxNumCtasPerSeqKv{std::max<int64_t>(1, maxNumPartialRows / numPartialRowsPerSplit)};
+        TLLM_LOG_DEBUG("Capping numCtasPerSeqKv from %d to %d to fit the multiCtasKv scratch space (%d SMs).",
+            options.mMaxNumCtasKv, static_cast<int>(maxNumCtasPerSeqKv), multiProcessorCount);
+        options = initialOptions;
+        options.mMaxNumCtasPerSeqKv
+            = static_cast<int32_t>(std::min<int64_t>(options.mMaxNumCtasPerSeqKv, maxNumCtasPerSeqKv));
+        numCtas = computeNumCtas(options, multiProcessorCount);
+        auto const [cappedX, cappedY, cappedZ] = numCtas;
+        TLLM_CHECK_WITH_INFO(getNumPartialRows(options, cappedX, cappedY, cappedZ) <= maxNumPartialRows,
+            "The multiCtasKv partial results do not fit the scratch space.");
+        return numCtas;
+    }
+
+    void setFmhaData(
+        RunnerParams const& params, FmhaOptions const& options, int64_t numPartialRows, FmhaData& fmhaData) const
     {
         // Fill MetaData
         fmhaData.mMetaData.cumSeqLensQPtrD = params.cumSeqLensQPtr;
@@ -747,15 +790,10 @@ private:
         // Fill OutputBuffers
         fmhaData.mOutputBuffers.oPtrD = params.oPtr;
         fmhaData.mOutputBuffers.multiCtasKvCounterPtrD = params.multiCtasKvCounterPtr;
-        // Split multiCtasKvScratchPtr into partialStats and partialO
-        // Note: The split calculation is done in setKernelParams with kernelMeta.mStepQ
-        // For FmhaData, we store the base pointer and let the kernel params handle the split
+        // Split multiCtasKvScratchPtr into partialStats and partialO. The kernel stores one block of partial rows per
+        // CTA, so partialO follows the partialStats of all the launched CTAs (which can be more than the SMs).
         fmhaData.mOutputBuffers.partialStatsPtrD = reinterpret_cast<float2*>(params.multiCtasKvScratchPtr);
-        // The partial buffers' pointers when the multiCtasKv mode is enabled.
-        int64_t partialStatsBufferSize = params.mMultiProcessorCount * options.mTileSizeQ * options.mNumInstsQ;
-        // partialO comes after partialStats, but exact offset depends on kernelMeta
-        // This will be properly set in setKernelParams
-        fmhaData.mOutputBuffers.partialOPtrD = fmhaData.mOutputBuffers.partialStatsPtrD + partialStatsBufferSize;
+        fmhaData.mOutputBuffers.partialOPtrD = fmhaData.mOutputBuffers.partialStatsPtrD + numPartialRows;
         fmhaData.mOutputBuffers.skipSoftmaxStatsPtrD = nullptr; // Not available in params (would need to be added)
         fmhaData.mOutputBuffers.softmaxStatsD = params.softmaxStatsPtr;
         fmhaData.mOutputBuffers.oDebugPtrD = nullptr;           // Debug output not supported in TensorRT-LLM
@@ -885,6 +923,134 @@ private:
         options.mNumSpecDecodingTokens = !isContext && params.mMaxSeqLenQ > 1 ? params.mMaxSeqLenQ : 0;
 
         options.mIsTrtllmLayout = true;
+    }
+
+    // Run the runner params through the option pipeline (parse, normalize, autotune, check, update).
+    std::tuple<FmhaOptions, FmhaOptionsFromArgs, int32_t> selectFmhaOptions(RunnerParams const& params) const
+    {
+        if (params.mIsCascadePrefix)
+        {
+            checkCascadePrefixParams(params);
+        }
+
+        auto select = [&](bool forcesCascadePrefixTile)
+        {
+            int32_t ctaDim = 512;
+            FmhaOptions options;
+            FmhaOptionsFromArgs optionsFromArgs;
+            parseOptionsFromRunnerParams(params, options);
+            if (params.mIsCascadePrefix)
+            {
+                setCascadePrefixOptions(params, forcesCascadePrefixTile, options, optionsFromArgs);
+            }
+            options.mCudaArch = intToCudaArch(mSM);
+            normalizeFmhaOptions(options);
+
+            FmhaAutoTuner autoTuner(options, optionsFromArgs, params.mMultiProcessorCount);
+            std::tie(options, optionsFromArgs, ctaDim) = autoTuner.selectKernel();
+            // Check if the options are valid or not.
+            checkFmhaOptions(options, optionsFromArgs);
+            // Update the options if needed.
+            updateFmhaOptions(options, optionsFromArgs);
+            return std::make_tuple(options, optionsFromArgs, ctaDim);
+        };
+
+        auto selected = select(/*forcesCascadePrefixTile=*/false);
+        if (params.mIsCascadePrefix && !isValidCascadePrefixKernel(std::get<0>(selected)))
+        {
+            // The autotuner only groups tokens and heads for some dtypes (e.g. not for FP8 Q with NVFP4 KV outside
+            // causal spec-decoding), so select the grouped KeepsMmaAb kernel directly.
+            TLLM_LOG_DEBUG("The autotuner did not select a dense grouped KeepsMmaAb cascade prefix kernel "
+                           "(kernelType=%d, tileSizeQ=%d); forcing one.",
+                static_cast<int>(std::get<0>(selected).mFmhaKernelType), std::get<0>(selected).mTileSizeQ);
+            selected = select(/*forcesCascadePrefixTile=*/true);
+            FmhaOptions const& options = std::get<0>(selected);
+            TLLM_CHECK_WITH_INFO(isValidCascadePrefixKernel(options),
+                "The cascade prefix kernel must be a dense grouped KeepsMmaAb kernel (maskType=%d, kernelType=%d, "
+                "groupsTokensHeadsQ=%d, tileSizeQ=%d, multiCtasKvMode=%d).",
+                static_cast<int>(options.mMaskType), static_cast<int>(options.mFmhaKernelType),
+                static_cast<int>(options.mGroupsTokensHeadsQ), options.mTileSizeQ,
+                static_cast<int>(options.mMultiCtasKvMode));
+        }
+        return selected;
+    }
+
+    // Check the runner params of the cascade prefix kernel (see TllmGenFmhaRunnerParams::mIsCascadePrefix).
+    static void checkCascadePrefixParams(RunnerParams const& params)
+    {
+        TLLM_CHECK_WITH_INFO(
+            !isContextKernel(params.mKernelType), "The cascade prefix kernel must use a generation kernel type.");
+        TLLM_CHECK_WITH_INFO(isPagedKv(params.mQkvLayout), "The cascade prefix kernel requires the pagedKv layout.");
+        TLLM_CHECK_WITH_INFO(params.mBatchSize == 1 && params.mMaxSeqLenQ == params.mSumOfSeqLensQ,
+            "The cascade prefix kernel runs all the query tokens as one sequence (mBatchSize = 1, mMaxSeqLenQ = "
+            "mSumOfSeqLensQ), got mBatchSize=%d, mMaxSeqLenQ=%d, mSumOfSeqLensQ=%d.",
+            params.mBatchSize, params.mMaxSeqLenQ, params.mSumOfSeqLensQ);
+        TLLM_CHECK_WITH_INFO(!params.mIsSpecDecTree && params.variableWindowTokenStartsPtr == nullptr
+                && params.variableWindowTokenEndsPtr == nullptr,
+            "The cascade prefix kernel uses a dense mask (no spec-dec tree or variable window).");
+        TLLM_CHECK_WITH_INFO(params.mSparseAttention == SparseType::None && !params.mUseBlockSparseAttention,
+            "The cascade prefix kernel does not support sparse attention.");
+        TLLM_CHECK_WITH_INFO(params.attentionSinksPtr == nullptr,
+            "The cascade prefix kernel does not support attention sinks (they would be counted twice).");
+        TLLM_CHECK_WITH_INFO(params.mSkipSoftmaxThresholdScaleFactor == 0.f,
+            "The cascade prefix kernel does not support skipping the softmax.");
+    }
+
+    // Set the options of the cascade prefix kernel (mirrors the trtllm-gen cascade mode). forcesTile bypasses the
+    // autotuner and selects a grouped KeepsMmaAb kernel with a tile size that fits the number of query rows.
+    static void setCascadePrefixOptions(
+        RunnerParams const& params, bool forcesTile, FmhaOptions& options, FmhaOptionsFromArgs& optionsFromArgs)
+    {
+        options.mFmhaKernelType = FmhaKernelType::KeepsMmaAbForGeneration;
+        // The custom spec-decoding flag lets the generation kernel keep seqLenQ > 1 and group tokens and heads
+        // without changing the dense mask (the causal one would make the autotuner switch to a causal mask).
+        // mSpecDecodingTargetMaxGenLen stays 0 as this is not a spec-dec tree.
+        options.mIsCausalSpecDecodingGen = false;
+        options.mIsCustomSpecDecodingGen = true;
+        options.mNumSpecDecodingTokens = 0;
+        options.mSpecDecodingTargetMaxGenLen = 0;
+        // Every query row attends to the whole prefix.
+        options.mMaskType = TrtllmGenAttentionMaskType::Dense;
+        options.mLeftSlidingWindow = -1;
+        options.mRightSlidingWindow = -1;
+        options.mChunkedAttentionSize = 0;
+        options.mIsChunkedCausal = false;
+        options.mIsSymmetricBidi = false;
+        options.mHasLeftSlidingBound = false;
+        options.mHasRightSlidingBound = false;
+        // The cascade prefix cubins interleave the MUFU ex2 and the row sums for headDimV 256.
+        if (options.mHeadDimV == 256)
+        {
+            options.mInterleavesMufuAndSums = true;
+            optionsFromArgs.mIsInterleavesMufuAndSumsSet = true;
+        }
+        // Only static-scheduler cascade prefix cubins are exported; keep the autotuner from switching to the
+        // persistent scheduler when the KV split is disabled and the grid needs several waves.
+        options.mTileScheduler = TileScheduler::Static;
+        optionsFromArgs.mIsTileSchedulerSet = true;
+        if (forcesTile)
+        {
+            // The number of query rows of the virtual sequence per KV head.
+            int32_t const numRowsPerKvHead{params.mSumOfSeqLensQ * params.mNumHeadsQPerKv};
+            options.mEnablesAutoTuner = false;
+            options.mTileSizeQ = numRowsPerKvHead > 64 ? 128 : 64;
+            optionsFromArgs.mIsTileSizeQSet = true;
+            options.mGroupsTokensHeadsQ = true;
+            // Not GmemReductionWithSeparateKernel (see isValidCascadePrefixKernel).
+            options.mMultiCtasKvMode = params.mMultiCtasKvMode ? tensorrt_llm::kernels::MultiCtasKvMode::GmemReduction
+                                                               : tensorrt_llm::kernels::MultiCtasKvMode::Disabled;
+        }
+    }
+
+    // Whether the selected options are a valid cascade prefix kernel. The separate reduction kernel
+    // (fmhaReduction.cu) applies the causal spec-decoding seqLenKv shrink, which is wrong for the dense prefix.
+    static bool isValidCascadePrefixKernel(FmhaOptions const& options)
+    {
+        return isDenseMask(options.mMaskType) && isKeepsMmaAbForGenerationKernel(options.mFmhaKernelType)
+            && options.mGroupsTokensHeadsQ && !options.mSingleTokenQ && !options.mSingleTokenQPerCta
+            && (options.mTileSizeQ == 64 || options.mTileSizeQ == 128)
+            && options.mTileScheduler == TileScheduler::Static
+            && !isGmemReductionWithSeparateKernel(options.mMultiCtasKvMode);
     }
 
     void populateJsonConfig(FmhaOptions const& options, std::ostringstream& sstream) const

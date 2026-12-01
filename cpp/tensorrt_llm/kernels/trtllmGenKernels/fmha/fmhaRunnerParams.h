@@ -346,6 +346,12 @@ struct TllmGenFmhaRunnerParams
     int32_t mLayerIdx = 0;
     // Whether the spec-dec tree is used.
     bool mIsSpecDecTree = false;
+    // Whether this is the shared-prefix kernel of cascade attention. All the query tokens of the batch form one
+    // virtual sequence that attends to the shared prefix with a dense mask, using a KeepsMmaAbForGeneration kernel
+    // that groups tokens and heads (tileSizeQ 64 or 128). The caller passes mBatchSize = 1,
+    // mMaxSeqLenQ = mSumOfSeqLensQ, mMaxSeqLenKv = mSumOfSeqLensKv = the prefix length, cumSeqLensQPtr = {0, sumQ},
+    // seqLensKvPtr = {prefixLen}, the prefix page indices in kvPageIdxPtr and softmaxStatsPtr (for the merge).
+    bool mIsCascadePrefix = false;
     // The max seqLenQ used as row stride for generalPackedCustoMaskPtr.
     // When seqlensQPtr[i] < mPackedMaskMaxSeqLenQ, the packed mask tensor has
     // row stride ceilDiv(mPackedMaskMaxSeqLenQ, 32) rather than ceilDiv(seqLenQ, 32).
