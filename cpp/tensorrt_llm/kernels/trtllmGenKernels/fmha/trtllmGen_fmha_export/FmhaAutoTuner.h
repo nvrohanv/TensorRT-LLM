@@ -90,6 +90,8 @@ private:
 
   // Set ctaDim.
   void setCtaDim();
+  // Select the 2-CTA UTCMMA context kernel (CTA pairs along the Q heads) when it is supported.
+  void selectTwoCtaContextKernel();
 
   // Set mHeadDimPerStageKv.
   void setHeadDimPerStageKv();

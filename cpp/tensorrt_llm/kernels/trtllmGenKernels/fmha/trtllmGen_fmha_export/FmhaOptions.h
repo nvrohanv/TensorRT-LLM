@@ -196,6 +196,8 @@ struct FmhaOptions : public KernelConfigBase {
 struct FmhaOptionsFromArgs {
   // Relative error tolerance.
   bool mIsAtolSet{false};
+  // The number of CTAs in the cluster (X dimension).
+  bool mIsClusterDimXSet{false};
   // The head dimension per stage for Kv.
   bool mIsHeadDimPerStageKvSet{false};
   // The head dimension for Q and K.

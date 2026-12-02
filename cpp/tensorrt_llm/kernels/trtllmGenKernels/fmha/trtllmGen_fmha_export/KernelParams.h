@@ -667,6 +667,10 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
   // If there is only one page per tile, each CTA will only load half of NumKeysPerTile for K.
   if (options.mClusterDimX == 2 && kernelTraits.mNumKeysPerTile == kernelTraits.mTileSizeKv) {
     tileShapeK[1] /= 2;
+    // Non-MLA 2-CTA kernels load each V tile in 2 token partitions (with their own descriptor).
+    if (!options.mIsMlaGen && kernelTraits.mNumKPartitionsTileV == 2) {
+      tileShapeV[1] /= 2;
+    }
   }
 
   // If sparse attention is enabled, the shape and stride for K need to be updated for 2D layout
@@ -741,6 +745,12 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
     std::vector<uint32_t> tileShapeKvSf(shapeKvSf.size(), 1);
     tileShapeKvSf[0] = maxHeadDimKv / NumEltsPerSf * kernelTraits.mReshapeFactorKvSf;
     tileShapeKvSf[1] = kernelTraits.mNumKeysPerTile / kernelTraits.mReshapeFactorKvSf;
+    // With 2-CTA UTCMMA and one page per tile, each CTA (or V partition) loads the SFs of half of
+    // the tile, like the data (see tileShapeK and the SF SMEM layout in KernelTraits).
+    if (options.mClusterDimX == 2 && kernelTraits.mNumKeysPerTile == kernelTraits.mTileSizeKv) {
+      TLLM_CHECK_ERROR(tileShapeKvSf[1] % 2 == 0, "Internal error");
+      tileShapeKvSf[1] /= 2;
+    }
 
     // The tile box is reshaped from (headDim / NumEltsPerSf, tileSizeKv) into
     // (headDim / NumEltsPerSf * reshapeFactorKvSf, tileSizeKv / reshapeFactorKvSf).
@@ -893,6 +903,13 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
   params.mNumHeadsKv = options.mNumHeadsKv;
   params.mNumHeadsQ = options.mNumHeadsQ;
   params.mNumHeadsQPerKv = options.mNumHeadsQPerKv;
+  // The 2-CTA context kernels process the Q heads 2h and 2h+1 in a CTA pair that shares the KV
+  // head: numHeadsQPerKv (a runtime value) must be even.
+  if (kernelTraits.mUseUtcmma2CtaMode && !kernelTraits.mIsMlaGen &&
+      isContextKernel(kernelTraits.mFmhaKernelType)) {
+    TLLM_CHECK_ERROR(options.mNumHeadsQPerKv % 2 == 0 && options.mNumHeadsQ % 2 == 0,
+                     "The 2-CTA context kernels require an even number of Q heads per KV head.");
+  }
   params.mNumHeadsQPerKvDivisor = trtllm::dev::fast_mod_div(options.mNumHeadsQPerKv);
   params.mNumHiddenEltsO = options.mNumHeadsQ * options.mHeadDimV;
   params.mNumTokensPerCtaQ = numTokensPerCtaQ;
