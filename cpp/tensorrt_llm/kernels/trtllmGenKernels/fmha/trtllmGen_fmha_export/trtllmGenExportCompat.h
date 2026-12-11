@@ -152,6 +152,8 @@ template <> inline std::string toString(AttentionMaskType e) {
     return "Causal";
   case AttentionMaskType::SlidingWindow:
     return "SlidingWindow";
+  case AttentionMaskType::SlidingWindowCustom:
+    return "SlidingWindowCustom";
   case AttentionMaskType::Custom:
     return "Custom";
   case AttentionMaskType::ChunkedCausal:

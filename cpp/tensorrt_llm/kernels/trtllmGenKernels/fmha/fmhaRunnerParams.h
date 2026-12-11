@@ -42,7 +42,8 @@ enum class TrtllmGenAttentionMaskType
     // Chunked causal mask. normalizeFmhaOptions folds this to SlidingWindow with a runtime flag.
     ChunkedCausal = 4,
     // Per-token contiguous window bounds.
-    VariableWindow = 5
+    VariableWindow = 5,
+    SlidingWindowCustom = 6
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -58,11 +59,16 @@ enum class TrtllmGenAttentionMaskType
 ATTENTION_MASK_TYPE_FUNCTION(Dense)
 ATTENTION_MASK_TYPE_FUNCTION(Causal)
 ATTENTION_MASK_TYPE_FUNCTION(SlidingWindow)
-ATTENTION_MASK_TYPE_FUNCTION(Custom)
 ATTENTION_MASK_TYPE_FUNCTION(ChunkedCausal)
 ATTENTION_MASK_TYPE_FUNCTION(VariableWindow)
+ATTENTION_MASK_TYPE_FUNCTION(SlidingWindowCustom)
 
 #undef ATTENTION_MASK_TYPE_FUNCTION
+
+inline bool isCustomMask(TrtllmGenAttentionMaskType maskType)
+{
+    return maskType == TrtllmGenAttentionMaskType::Custom || isSlidingWindowCustomMask(maskType);
+}
 
 inline bool isAnySlidingWindowMask(TrtllmGenAttentionMaskType maskType)
 {
@@ -255,6 +261,8 @@ struct TllmGenFmhaRunnerParams
     int32_t const* generalPackedCustoMaskPtr;
     // The custom mask ptr.
     uint32_t* customMaskPtr;
+    // The number of uint32 elements behind customMaskPtr.
+    int64_t customMaskCapacity = 0;
     // The packed custom mask's offsets of each sequence.
     int64_t* customMaskOffsetsPtr;
     // The first sparseMask offsets in the Kv sequence dimension.

@@ -255,7 +255,7 @@ public:
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
         // dimension.
-        computeNumCtas(options, params.mMultiProcessorCount);
+        computeLaunchGrid(options, params);
 
         if (shouldUseNvrtc(options))
         {
@@ -276,6 +276,23 @@ public:
         TLLM_LOG_DEBUG("TRTLLM-Gen kernel traits: %s", info.c_str());
 
         return std::make_pair(true, info);
+    }
+
+    std::tuple<int32_t, int32_t, int32_t> computeLaunchGrid(FmhaOptions& options, RunnerParams const& params) const
+    {
+        auto grid = computeNumCtas(options, params.mMultiProcessorCount);
+        if (isSlidingWindowCustomMask(options.mMaskType) && params.mMultiCtasKvMode
+            && !mFunctions.count(lookupHashFromFmhaOptions(options).first))
+        {
+            // Some combined-mask shapes only ship a static global-memory reduction cubin.
+            options.mTileScheduler = TileScheduler::Static;
+            options.mMultiCtasKvMode = MultiCtasKvMode::GmemReduction;
+            grid = computeNumCtas(options, params.mMultiProcessorCount);
+            // computeNumCtas disables reduction when the grid needs only one KV CTA.
+            // The exported reduction cubin also handles that grid.
+            options.mMultiCtasKvMode = MultiCtasKvMode::GmemReduction;
+        }
+        return grid;
     }
 
     void algoFilterForCubinPath(FmhaOptions& options) const
@@ -315,6 +332,10 @@ public:
                 "VariableWindow requires variableWindowTokenStartsPtr and variableWindowTokenEndsPtr.");
         }
 
+        // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
+        // dimension.
+        auto [numCtasX, numCtasY, numCtasZ] = computeLaunchGrid(options, params);
+
         // Any caller that selects MultiCtasKvMode must supply the partial-reduction scratch pool
         // and per-CTA counter; fail fast here instead of silently falling back to Disabled.
         if (options.mMultiCtasKvMode == tensorrt_llm::kernels::MultiCtasKvMode::GmemReduction
@@ -326,15 +347,11 @@ public:
                 "The dispatcher must allocate and pass these buffers.");
         }
 
-        // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
-        // dimension.
-        auto [numCtasX, numCtasY, numCtasZ] = computeNumCtas(options, params.mMultiProcessorCount);
-
         // Set the launch grid size.
         tg::CudaRunner::Grid grid{numCtasX, numCtasY, numCtasZ};
 
         // Prepare custom mask for spec-decoding generation kernels if needed.
-        if (params.mLayerIdx == 0 && params.mIsSpecDecTree)
+        if (params.mIsSpecDecTree)
         {
             int32_t stepQ = options.mTileSizeQ * options.mNumInstsQ;
             int32_t stepKv = options.mTileSizeKv * options.mNumInstsKv;
@@ -880,6 +897,7 @@ private:
 
         // spec-decoding
         bool isContext = params.mKernelType == FmhaKernelType::Context;
+        options.mSpecDecodingTargetMaxGenLen = params.mIsSpecDecTree ? params.mMaxSeqLenQ : 0;
         options.mIsCustomSpecDecodingGen = !isContext && params.mMaxSeqLenQ > 1 && params.mIsSpecDecTree;
         options.mIsCausalSpecDecodingGen = !isContext && params.mMaxSeqLenQ > 1 && !params.mIsSpecDecTree;
         options.mNumSpecDecodingTokens = !isContext && params.mMaxSeqLenQ > 1 ? params.mMaxSeqLenQ : 0;
@@ -1025,7 +1043,7 @@ private:
         RunnerParams const& params, SelectKernelParams const& selectKernelParams) const
     {
         bool const isSlidingWindow
-            = selectKernelParams.mMaskType == TrtllmGenAttentionMaskType::SlidingWindow;
+            = isSlidingWindowMask(selectKernelParams.mMaskType) || isSlidingWindowCustomMask(selectKernelParams.mMaskType);
         bool const isVariableWindow
             = selectKernelParams.mMaskType == TrtllmGenAttentionMaskType::VariableWindow;
         bool const hasLeftSlidingBound = isVariableWindow || (isSlidingWindow && params.mLeftSlidingWindow >= 0);

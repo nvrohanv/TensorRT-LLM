@@ -21,6 +21,7 @@
 #include "tensorrt_llm/kernels/gptKernels.h"
 #include "tensorrt_llm/kernels/mlaKernels.h"
 #include "tensorrt_llm/kernels/sparseAttentionKernels.h"
+#include "tensorrt_llm/kernels/trtllmGenKernels/fmha/prepareCustomMask.h"
 #include "tensorrt_llm/runtime/torchUtils.h"
 #include "tensorrt_llm/runtime/utils/debugUtils.h"
 #include "tensorrt_llm/thop/attentionOp.h"
@@ -526,6 +527,9 @@ public:
                         "Expecting spec_bl_tree_first_sparse_mask_offset_kv spec-dec mode.");
                     enqueue_params.spec_decoding_bl_tree_mask_offset
                         = spec_decoding_tensor_params[3].value().data_ptr<int64_t>();
+                    TORCH_CHECK(spec_decoding_tensor_params[4]->is_contiguous(),
+                        "spec_decoding_bl_tree_mask must be contiguous.");
+                    enqueue_params.spec_decoding_bl_tree_mask_capacity = spec_decoding_tensor_params[4]->numel();
                     enqueue_params.spec_decoding_bl_tree_mask
                         = spec_decoding_tensor_params[4].value().data_ptr<uint32_t>();
                     enqueue_params.spec_bl_tree_first_sparse_mask_offset_kv
@@ -550,7 +554,10 @@ public:
                 enqueue_params.spec_decoding_packed_mask = spec_decoding_tensor_params[2].value().data_ptr<int32_t>();
                 enqueue_params.spec_decoding_is_generation_length_variable = true;
                 TLLM_CHECK(spec_decoding_tensor_params[1].value().dim() == 2); // [batch_size, max_draft_len + 1]
-                enqueue_params.spec_decoding_max_generation_length = spec_decoding_tensor_params[1].value().sizes()[1];
+                auto const& packedMask = spec_decoding_tensor_params[2].value();
+                TLLM_CHECK(!useTllmGen || packedMask.dim() == 3);
+                enqueue_params.spec_decoding_max_generation_length
+                    = useTllmGen ? packedMask.size(1) : spec_decoding_tensor_params[1]->size(1);
             }
 
             // Current mlaGeneration will using fmha to do attention, so we don't go into enqueueGeneration
@@ -992,6 +999,13 @@ bool attention_supports_nvfp4_output(int64_t const num_heads, int64_t const num_
     return op->supportsNvFp4Output();
 }
 
+int64_t spec_dec_tree_custom_mask_capacity(
+    int64_t const max_num_requests, int64_t const max_seq_len_q, int64_t const num_heads_q_per_kv)
+{
+    return tensorrt_llm::kernels::getCustomMaskCapacityUpperBound(static_cast<int32_t>(max_num_requests),
+        static_cast<int32_t>(max_seq_len_q), static_cast<int32_t>(num_heads_q_per_kv));
+}
+
 KvCachePoolPointers buildKvCachePoolPointers(at::Tensor const& hostKvCachePoolPointers, int32_t poolIndex,
     int64_t intraPoolOffset, int64_t blockSize, int32_t layerIdxInCachePool, int32_t kvFactor, bool isFp4KvCache)
 {
@@ -1099,4 +1113,5 @@ TRTLLM_NAMESPACE_END
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("attention_supports_nvfp4_output", &tensorrt_llm::torch_ext::attention_supports_nvfp4_output);
+    m.def("spec_dec_tree_custom_mask_capacity", &tensorrt_llm::torch_ext::spec_dec_tree_custom_mask_capacity);
 }

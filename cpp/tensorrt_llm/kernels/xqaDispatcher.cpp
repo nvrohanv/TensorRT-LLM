@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@
 #include "tensorrt_llm/kernels/decoderMaskedMultiheadAttention/decoderXQAImplCommon.h"
 #include "tensorrt_llm/kernels/sparseAttentionKernels.h"
 #include "tensorrt_llm/kernels/unfusedAttentionKernels.h"
+#include <algorithm>
 #include <cstdint>
 
 namespace
@@ -300,8 +301,8 @@ bool XqaDispatcher::isSupported()
         // Problem size fields used by FMHA kernel selection (computeNumCtas). Must be non-zero to avoid
         // integer divide-by-zero when mMultiCtasKvMode is true. Actual launch uses real sizes from runImpl.
         tllmRunnerParams.mBatchSize = 1;
-        tllmRunnerParams.mMaxSeqLenQ = 1;
-        tllmRunnerParams.mMaxSeqLenKv = 1;
+        tllmRunnerParams.mMaxSeqLenQ = mFixedParams.isSpecDecoding ? 2 : 1;
+        tllmRunnerParams.mMaxSeqLenKv = tllmRunnerParams.mMaxSeqLenQ;
         tllmRunnerParams.mMultiProcessorCount = mMultiProcessorCount;
 
         // Sparse MQA/GQA uses trtllm-gen sparse kernel.
@@ -506,6 +507,15 @@ void XqaDispatcher::runImpl(
         tllmRunnerParams.mMaxSeqLenKv = (tllmRunnerParams.mQkvLayout == QkvLayout::PagedKv)
             ? params.max_attention_window_size
             : params.max_past_kv_length;
+        bool const isSpecDecTree = params.is_spec_dec_tree && params.multi_query_tokens;
+        if (isSpecDecTree)
+        {
+            TLLM_CHECK_WITH_INFO(params.spec_decoding_max_generation_length > 0,
+                "spec_decoding_max_generation_length must be positive for tree decoding.");
+            tllmRunnerParams.mMaxSeqLenQ
+                = std::min(tllmRunnerParams.mMaxSeqLenQ, params.spec_decoding_max_generation_length);
+            tllmRunnerParams.mMaxSeqLenKv = params.max_past_kv_length + tllmRunnerParams.mMaxSeqLenQ;
+        }
         tllmRunnerParams.mSumOfSeqLensQ = int(params.batch_size * beam_width * tllmRunnerParams.mMaxSeqLenQ);
         // XQA uses causal-sliding semantics, so translate single-window W into
         // FA4 (L, R) = (W - 1, 0). W <= 0 or sentinel INT_MAX means "no window".
@@ -530,13 +540,19 @@ void XqaDispatcher::runImpl(
         tllmRunnerParams.mMultiProcessorCount = mMultiProcessorCount;
         tllmRunnerParams.stream = params.stream;
         tllmRunnerParams.mSfStartTokenIdx = params.start_token_idx_sf;
-        tllmRunnerParams.mIsSpecDecTree = params.is_spec_dec_tree && params.multi_query_tokens;
+        tllmRunnerParams.mIsSpecDecTree = isSpecDecTree;
         // Declare SWA layers as SlidingWindow directly so warmup and runtime
         // pick the same kernel bucket (no JIT miss)
-        tllmRunnerParams.mMaskType = tllmRunnerParams.mIsSpecDecTree
-            ? TrtllmGenAttentionMaskType::Custom
-            : (params.is_sliding_window ? TrtllmGenAttentionMaskType::SlidingWindow
-                                        : TrtllmGenAttentionMaskType::Causal);
+        tllmRunnerParams.mMaskType
+            = params.is_sliding_window ? TrtllmGenAttentionMaskType::SlidingWindow : TrtllmGenAttentionMaskType::Causal;
+        if (isSpecDecTree)
+        {
+            bool const usesWindow = tllmRunnerParams.mLeftSlidingWindow >= 0
+                && tllmRunnerParams.mMaxSeqLenKv > params.cyclic_attention_window_size;
+            tllmRunnerParams.mMaskType
+                = usesWindow ? TrtllmGenAttentionMaskType::SlidingWindowCustom : TrtllmGenAttentionMaskType::Custom;
+            tllmRunnerParams.mChunkedAttentionSize = 0;
+        }
         if (!tllmRunnerParams.mIsSpecDecTree && params.chunked_attention_size != INT_MAX
             && params.chunked_attention_size > 0)
         {
@@ -549,6 +565,7 @@ void XqaDispatcher::runImpl(
         tllmRunnerParams.generalPackedCustoMaskPtr = params.spec_decoding_packed_mask;
         tllmRunnerParams.mPackedMaskMaxSeqLenQ = params.spec_decoding_max_generation_length;
         tllmRunnerParams.customMaskPtr = params.spec_decoding_bl_tree_mask;
+        tllmRunnerParams.customMaskCapacity = params.spec_decoding_bl_tree_mask_capacity;
         tllmRunnerParams.customMaskOffsetsPtr = params.spec_decoding_bl_tree_mask_offset;
         tllmRunnerParams.firstSparseMaskOffsetsKvPtr = params.spec_bl_tree_first_sparse_mask_offset_kv;
         tllmRunnerParams.mSkipSoftmaxThresholdScaleFactor = params.skip_softmax_threshold_scale_factor;

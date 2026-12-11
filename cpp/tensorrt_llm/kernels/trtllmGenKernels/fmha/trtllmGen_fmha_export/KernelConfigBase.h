@@ -127,7 +127,8 @@ enum class AttentionMaskType {
   ChunkedCausal,
   // Per-token contiguous window. Each packed-Q row reads inclusive local K bounds [start, end],
   // which must contain that Q row's K-space position: start <= qPosK <= end.
-  VariableWindow
+  VariableWindow,
+  SlidingWindowCustom = 6
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -142,11 +143,15 @@ enum class AttentionMaskType {
 ATTENTION_MASK_TYPE_FUNCTION(Dense)
 ATTENTION_MASK_TYPE_FUNCTION(Causal)
 ATTENTION_MASK_TYPE_FUNCTION(SlidingWindow)
-ATTENTION_MASK_TYPE_FUNCTION(Custom)
 ATTENTION_MASK_TYPE_FUNCTION(ChunkedCausal)
 ATTENTION_MASK_TYPE_FUNCTION(VariableWindow)
+ATTENTION_MASK_TYPE_FUNCTION(SlidingWindowCustom)
 
 #undef ATTENTION_MASK_TYPE_FUNCTION
+
+__host__ __device__ inline bool isCustomMask(AttentionMaskType maskType) {
+  return maskType == AttentionMaskType::Custom || isSlidingWindowCustomMask(maskType);
+}
 
 // True for any contiguous-window mask (SlidingWindow OR VariableWindow). Use this
 // in place of isSlidingWindowMask when a code path should fire for both the basic (L, R)-only
@@ -409,6 +414,8 @@ template <> inline std::string toString(AttentionMaskType e) {
     return "Causal";
   case AttentionMaskType::SlidingWindow:
     return "SlidingWindow";
+  case AttentionMaskType::SlidingWindowCustom:
+    return "SlidingWindowCustom";
   case AttentionMaskType::Custom:
     return "Custom";
   case AttentionMaskType::ChunkedCausal:

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +25,7 @@
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/memoryUtils.h"
-#include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaKernels.h"
+#include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunnerParams.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/prepareCustomMask.h"
 #include "tensorrt_llm/runtime/bufferManager.h"
@@ -35,12 +35,14 @@ namespace
 {
 
 using tensorrt_llm::kernels::FmhaKernelType;
+using tensorrt_llm::kernels::getCustomMaskCapacityUpperBound;
+using tensorrt_llm::kernels::getCustomMaskSizeUpperBound;
 using tensorrt_llm::kernels::runPrepareCustomMask;
 using tensorrt_llm::kernels::TllmGenFmhaRunnerParams;
+using tensorrt_llm::runtime::bufferCast;
 using tensorrt_llm::runtime::BufferManager;
 using tensorrt_llm::runtime::CudaStream;
 using tensorrt_llm::runtime::MemoryType;
-using tensorrt_llm::runtime::bufferCast;
 
 inline int32_t ceilDiv(int32_t dividend, int32_t divisor)
 {
@@ -293,12 +295,19 @@ protected:
         int64_t totalMaskSize = static_cast<int64_t>(batchSize) * maxNumTilesQ * maxNumCustomMaskTilesKv * numInstsQ
             * numInstsKv * (tileSizeQ * tileSizeKvPadded) / 32;
 
+        int32_t const stepQ = tileSizeQ * numInstsQ;
+        int32_t const stepKv = tileSizeKv * numInstsKv;
+        int64_t const maskCapacity = std::max(totalMaskSize,
+            getCustomMaskSizeUpperBound(FmhaKernelType::KeepsMmaAbForGeneration, batchSize, uniformSeqLenQ,
+                numHeadsQPerKv, stepQ, stepKv, tileSizeQ, tileSizeKv));
+
         auto customMaskOffsetsDevice = mBufferManager->gpu(batchSize, nvinfer1::DataType::kINT64);
-        auto customMaskDevice = mBufferManager->gpu(totalMaskSize, nvinfer1::DataType::kINT32);
+        auto customMaskDevice = mBufferManager->gpu(maskCapacity, nvinfer1::DataType::kINT32);
 
         // Clear GPU buffers to ensure no stale data from previous tests
-        cudaMemsetAsync(bufferCast<int64_t>(*customMaskOffsetsDevice), 0, batchSize * sizeof(int64_t), mStream->get());
-        cudaMemsetAsync(bufferCast<int32_t>(*customMaskDevice), 0, totalMaskSize * sizeof(int32_t), mStream->get());
+        cudaMemsetAsync(
+            bufferCast<int64_t>(*customMaskOffsetsDevice), 0, batchSize * sizeof(int64_t), mStream->get());
+        cudaMemsetAsync(bufferCast<int32_t>(*customMaskDevice), 0, maskCapacity * sizeof(int32_t), mStream->get());
         cudaStreamSynchronize(mStream->get());
 
         TllmGenFmhaRunnerParams runnerParams;
@@ -313,9 +322,8 @@ protected:
         runnerParams.generalPackedCustoMaskPtr = bufferCast<int32_t>(*inputPackedMaskDevice);
         runnerParams.customMaskOffsetsPtr = bufferCast<int64_t>(*customMaskOffsetsDevice);
         runnerParams.customMaskPtr = reinterpret_cast<uint32_t*>(bufferCast<int32_t>(*customMaskDevice));
+        runnerParams.customMaskCapacity = maskCapacity;
 
-        int32_t const stepQ = tileSizeQ * numInstsQ;
-        int32_t const stepKv = tileSizeKv * numInstsKv;
         runPrepareCustomMask(runnerParams, FmhaKernelType::KeepsMmaAbForGeneration, stepQ, stepKv, tileSizeQ,
             tileSizeKv, mStream->get());
         cudaError_t cudaErr = cudaStreamSynchronize(mStream->get());
@@ -354,6 +362,67 @@ protected:
         }
     }
 
+    // Fills every tree bit and checks the SwapsMmaAb kernels write nothing past the C++ capacity bound.
+    void testSwapsMmaAbStaysWithinCapacity(int32_t batchSize, int32_t seqLenQ, int32_t maxSeqLenKv,
+        int32_t numHeadsQPerKv, int32_t tileSizeQ, int32_t numInstsKv)
+    {
+        int32_t const tileSizeKv = 128;
+        int32_t const stepQ = tileSizeQ;
+        int32_t const stepKv = tileSizeKv * numInstsKv;
+
+        std::mt19937 gen(7);
+        std::uniform_int_distribution<> seqLenKvDist(seqLenQ, maxSeqLenKv);
+        std::vector<int32_t> seqLensQ(batchSize, seqLenQ);
+        std::vector<int32_t> seqLensKv(batchSize);
+        std::vector<int32_t> firstSparseMaskOffsetsKv(batchSize);
+        std::vector<int32_t> cumSeqLensQ(batchSize + 1, 0);
+        for (int32_t i = 0; i < batchSize; ++i)
+        {
+            seqLensKv[i] = seqLenKvDist(gen);
+            firstSparseMaskOffsetsKv[i] = seqLensKv[i] - seqLenQ;
+            cumSeqLensQ[i + 1] = cumSeqLensQ[i] + seqLenQ;
+        }
+        std::vector<int32_t> packedMaskHost(batchSize * seqLenQ * ceilDiv(seqLenQ, 32), -1);
+
+        int64_t const capacity = getCustomMaskSizeUpperBound(FmhaKernelType::SwapsMmaAbForGeneration, batchSize,
+            seqLenQ, numHeadsQPerKv, stepQ, stepKv, tileSizeQ, tileSizeKv);
+        EXPECT_LE(capacity, getCustomMaskCapacityUpperBound(batchSize, seqLenQ, numHeadsQPerKv));
+        int64_t const guardSize = 4096;
+
+        auto seqLensQDevice = mBufferManager->copyFrom(seqLensQ, MemoryType::kGPU);
+        auto seqLensKvDevice = mBufferManager->copyFrom(seqLensKv, MemoryType::kGPU);
+        auto cumSeqLensQDevice = mBufferManager->copyFrom(cumSeqLensQ, MemoryType::kGPU);
+        auto firstSparseMaskOffsetsKvDevice = mBufferManager->copyFrom(firstSparseMaskOffsetsKv, MemoryType::kGPU);
+        auto packedMaskDevice = mBufferManager->copyFrom(packedMaskHost, MemoryType::kGPU);
+        auto customMaskOffsetsDevice = mBufferManager->gpu(batchSize, nvinfer1::DataType::kINT64);
+        auto customMaskDevice = mBufferManager->gpu(capacity + guardSize, nvinfer1::DataType::kINT32);
+        cudaMemsetAsync(
+            bufferCast<int32_t>(*customMaskDevice), 0, (capacity + guardSize) * sizeof(int32_t), mStream->get());
+
+        TllmGenFmhaRunnerParams runnerParams;
+        runnerParams.mBatchSize = batchSize;
+        runnerParams.mNumHeadsQPerKv = numHeadsQPerKv;
+        runnerParams.mMaxSeqLenQ = seqLenQ;
+        runnerParams.mMaxSeqLenKv = *std::max_element(seqLensKv.begin(), seqLensKv.end());
+        runnerParams.seqLensKvPtr = bufferCast<int32_t>(*seqLensKvDevice);
+        runnerParams.cumSeqLensQPtr = bufferCast<int32_t>(*cumSeqLensQDevice);
+        runnerParams.seqLensQPtr = bufferCast<int32_t>(*seqLensQDevice);
+        runnerParams.firstSparseMaskOffsetsKvPtr = bufferCast<int32_t>(*firstSparseMaskOffsetsKvDevice);
+        runnerParams.generalPackedCustoMaskPtr = bufferCast<int32_t>(*packedMaskDevice);
+        runnerParams.customMaskOffsetsPtr = bufferCast<int64_t>(*customMaskOffsetsDevice);
+        runnerParams.customMaskPtr = reinterpret_cast<uint32_t*>(bufferCast<int32_t>(*customMaskDevice));
+        runnerParams.customMaskCapacity = capacity;
+
+        runPrepareCustomMask(runnerParams, FmhaKernelType::SwapsMmaAbForGeneration, stepQ, stepKv, tileSizeQ,
+            tileSizeKv, mStream->get());
+        ASSERT_EQ(cudaStreamSynchronize(mStream->get()), cudaSuccess);
+
+        auto customMaskHost = mBufferManager->copyFrom(*customMaskDevice, MemoryType::kCPU);
+        auto* mask = reinterpret_cast<uint32_t*>(bufferCast<int32_t>(*customMaskHost));
+        EXPECT_TRUE(std::any_of(mask, mask + capacity, [](uint32_t word) { return word != 0; }));
+        EXPECT_TRUE(std::all_of(mask + capacity, mask + capacity + guardSize, [](uint32_t word) { return word == 0; }));
+    }
+
     std::shared_ptr<CudaStream> mStream;
     std::shared_ptr<BufferManager> mBufferManager;
 };
@@ -372,6 +441,152 @@ TEST_F(PrepareCustomMaskTest, MediumBatch)
         /* maxSeqLenQ */ 32,
         /* maxSeqLenKv */ 256,
         /* numHeadsQPerKv */ 8);
+}
+
+TEST_F(PrepareCustomMaskTest, LargeBatchParallelOffsetScan)
+{
+    testPrepareCustomMask(/* batchSize */ 128,
+        /* maxSeqLenQ */ 16,
+        /* maxSeqLenKv */ 128,
+        /* numHeadsQPerKv */ 4);
+}
+
+TEST_F(PrepareCustomMaskTest, SlidingWindowCustomAttention)
+{
+    using namespace tensorrt_llm::kernels;
+    TllmGenFmhaRunner runner(DATA_TYPE_E4M3, DATA_TYPE_E4M3, DATA_TYPE_E4M3, DATA_TYPE_BF16);
+    TllmGenFmhaRunnerParams params{};
+    params.mKernelType = FmhaKernelType::Generation;
+    params.mQkvLayout = QkvLayout::PagedKv;
+    params.mMaskType = TrtllmGenAttentionMaskType::SlidingWindowCustom;
+    params.mIsSpecDecTree = true;
+    params.mLeftSlidingWindow = 63;
+    params.mRightSlidingWindow = 0;
+    params.mBatchSize = 1;
+    params.mNumHeadsQ = params.mNumHeadsQPerKv = 4;
+    params.mNumHeadsKv = 1;
+    params.mHeadDimQk = params.mHeadDimV = 128;
+    params.mSumOfSeqLensQ = params.mMaxSeqLenQ = 3;
+    params.mSumOfSeqLensKv = params.mMaxSeqLenKv = 130;
+    params.mNumTokensPerPage = 32;
+    params.mMaxNumPagesPerSeqKv = 5;
+    params.mMultiCtasKvMode = true;
+    params.mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+
+    auto const [supported, reason] = runner.isSupportedWithInfo(params);
+    ASSERT_TRUE(supported) << reason;
+    // Zero Q and K give uniform scores. A one-hot V identifies each visible KV position.
+    int const headDim = params.mHeadDimV;
+    int const outputSize = params.mMaxSeqLenQ * params.mNumHeadsQ * headDim;
+    auto q = mBufferManager->gpu(outputSize);
+    mBufferManager->setZero(*q);
+    auto output = mBufferManager->gpu(outputSize, nvinfer1::DataType::kBF16);
+    int const kvPlaneSize = params.mMaxNumPagesPerSeqKv * params.mNumTokensPerPage * headDim;
+    std::vector<uint8_t> kvData(2 * kvPlaneSize, 0);
+    for (int k = 0; k < params.mMaxSeqLenKv; ++k)
+    {
+        kvData[kvPlaneSize + k * headDim + k % headDim] = 0x38; // E4M3 1.0
+    }
+    auto kv = mBufferManager->copyFrom(kvData, MemoryType::kGPU);
+    auto pages = mBufferManager->copyFrom(std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, MemoryType::kGPU);
+    auto lengths = mBufferManager->copyFrom(std::vector<int32_t>{0, 3, 130, 127}, MemoryType::kGPU);
+    std::vector<int32_t> const tree{1, 3, 5}; // Root and two sibling nodes.
+    auto packed = mBufferManager->copyFrom(tree, MemoryType::kGPU);
+    auto scale = mBufferManager->copyFrom(std::vector<float>{1.f}, MemoryType::kGPU);
+    params.customMaskCapacity = getCustomMaskCapacityUpperBound(1, params.mMaxSeqLenQ, params.mNumHeadsQPerKv);
+    auto mask = mBufferManager->gpu(params.customMaskCapacity, nvinfer1::DataType::kINT32);
+    auto offsets = mBufferManager->gpu(1, nvinfer1::DataType::kINT64);
+    auto counter = mBufferManager->gpu(params.mMultiProcessorCount, nvinfer1::DataType::kINT32);
+    auto scratch = mBufferManager->gpu(params.mMultiProcessorCount * 128 * (headDim + 2), nvinfer1::DataType::kFLOAT);
+    mBufferManager->setZero(*mask);
+    mBufferManager->setZero(*counter);
+    params.stream = mStream->get();
+    params.qPtr = q->data();
+    params.oPtr = output->data();
+    params.kvPtr = kv->data();
+    params.kvPageIdxPtr = bufferCast<int32_t>(*pages);
+    params.mNumPagesInMemPool = pages->getSize();
+    params.cumSeqLensQPtr = bufferCast<int32_t>(*lengths);
+    params.seqLensQPtr = params.cumSeqLensQPtr + 1;
+    params.seqLensKvPtr = params.cumSeqLensQPtr + 2;
+    params.firstSparseMaskOffsetsKvPtr = bufferCast<int32_t>(*lengths) + 3;
+    params.generalPackedCustoMaskPtr = bufferCast<int32_t>(*packed);
+    params.customMaskPtr = reinterpret_cast<uint32_t*>(mask->data());
+    params.customMaskOffsetsPtr = bufferCast<int64_t>(*offsets);
+    params.scaleSoftmaxLog2Ptr = params.outputScalePtr = bufferCast<float>(*scale);
+    params.mScaleQ = 1.f;
+    params.multiCtasKvCounterPtr = bufferCast<int32_t>(*counter);
+    params.multiCtasKvScratchPtr = scratch->data();
+
+    runner.run(params);
+    auto hostOutput = mBufferManager->copyFrom(*output, MemoryType::kCPU);
+    ASSERT_EQ(cudaStreamSynchronize(params.stream), cudaSuccess);
+    auto const* values = bufferCast<__nv_bfloat16>(*hostOutput);
+    int const prefix = params.mMaxSeqLenKv - params.mMaxSeqLenQ;
+    for (int row = 0; row < params.mMaxSeqLenQ; ++row)
+    {
+        std::vector<int> visible(headDim, 0);
+        int count = 0;
+        for (int k = prefix + row - params.mLeftSlidingWindow; k <= prefix + row; ++k)
+        {
+            if (k < prefix || (tree[row] & (1 << (k - prefix))))
+            {
+                ++visible[k % headDim];
+                ++count;
+            }
+        }
+        for (int head = 0; head < params.mNumHeadsQ; ++head)
+        {
+            for (int col = 0; col < headDim; ++col)
+            {
+                EXPECT_NEAR(static_cast<float>(values[(row * params.mNumHeadsQ + head) * headDim + col]),
+                    static_cast<float>(visible[col]) / count, 1e-3f);
+            }
+        }
+    }
+}
+
+TEST_F(PrepareCustomMaskTest, SwapsMmaAbStaysWithinCapacity)
+{
+    for (int32_t const seqLenQ : {13, 31, 60})
+    {
+        for (int32_t const numHeadsQPerKv : {2, 4, 8})
+        {
+            for (int32_t const tileSizeQ : {8, 16, 32})
+            {
+                for (int32_t const numInstsKv : {1, 2})
+                {
+                    SCOPED_TRACE(::testing::Message() << "seqLenQ " << seqLenQ << " numHeadsQPerKv " << numHeadsQPerKv
+                                                      << " tileSizeQ " << tileSizeQ << " numInstsKv " << numInstsKv);
+                    testSwapsMmaAbStaysWithinCapacity(
+                        /* batchSize */ 8, seqLenQ, /* maxSeqLenKv */ 1024, numHeadsQPerKv, tileSizeQ, numInstsKv);
+                }
+            }
+        }
+    }
+}
+
+// The capacity check runs on the host before any launch, so this needs no SM100 GPU.
+TEST(PrepareCustomMaskCapacityTest, RejectsUndersizedBuffer)
+{
+    int32_t const batchSize = 2;
+    int32_t const seqLenQ = 13;
+    int32_t const numHeadsQPerKv = 2;
+    int32_t const tileSizeQ = 8;
+    int32_t const tileSizeKv = 128;
+    int32_t const stepKv = 256;
+
+    TllmGenFmhaRunnerParams runnerParams;
+    runnerParams.mBatchSize = batchSize;
+    runnerParams.mNumHeadsQPerKv = numHeadsQPerKv;
+    runnerParams.mMaxSeqLenQ = seqLenQ;
+    runnerParams.customMaskCapacity = getCustomMaskSizeUpperBound(FmhaKernelType::SwapsMmaAbForGeneration, batchSize,
+                                          seqLenQ, numHeadsQPerKv, tileSizeQ, stepKv, tileSizeQ, tileSizeKv)
+        - 1;
+
+    EXPECT_THROW(runPrepareCustomMask(runnerParams, FmhaKernelType::SwapsMmaAbForGeneration, tileSizeQ, stepKv,
+                     tileSizeQ, tileSizeKv, /* stream */ nullptr),
+        tensorrt_llm::common::TllmException);
 }
 
 } // namespace

@@ -12,7 +12,8 @@ if TYPE_CHECKING:
     from ..speculative.spec_tree_manager import SpecTreeManager
 
 from tensorrt_llm._torch.attention_backend import trtllm_gen
-from tensorrt_llm._utils import get_sm_version, maybe_pin_memory, prefer_pinned
+from tensorrt_llm._utils import (get_sm_version, is_sm_100f, maybe_pin_memory,
+                                 prefer_pinned)
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.llmapi import SkipSoftmaxAttentionConfig
@@ -685,22 +686,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.ctx_kv_indptr[:self.num_contexts + 1].copy_(
             self.host_ctx_kv_indptr[:self.num_contexts + 1], non_blocking=True)
 
-    def compute_max_num_custom_mask_tiles_kv_upper_bound(
-            self, max_seq_len_kv, min_first_sparse_mask_offset_kv,
-            tile_size_kv_per_cta) -> int:
-        """
-        Compute the conservative upper bound of numCustomMaskTilesKv.
-
-        Args:
-            max_seq_len_kv (int): The maximum seqLenKv in the batch
-            min_first_sparse_mask_offset_kv (int): The minimum firstSparseMaskOffsetKv in the batch
-            tile_size_kv_per_cta (int): tileSizeKvPerCta value
-        """
-        first_sparse_tile_offset = min_first_sparse_mask_offset_kv // tile_size_kv_per_cta
-        num_tiles_kv_total = math.ceil(max_seq_len_kv / tile_size_kv_per_cta)
-        max_num_custom_mask_tiles_kv = num_tiles_kv_total - first_sparse_tile_offset
-        return max_num_custom_mask_tiles_kv
-
     def spec_decoding_param_prepare_for_blackwell(self) -> None:
         """
         Prepare the blackwell parameters for the speculative decoding (Medusa and Eagle) generation-phase attention kernels.
@@ -721,27 +706,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             )
 
         if self.spec_decoding_bl_tree_mask is None:
-            # Custom mask covers the tree region (seqLenQ x seqLenQ).
-            # The mask buffer needs extra room for tile boundary crossing:
-            # when firstSparse is not aligned to stepKv (=tileSizeKv*numInstsKv),
-            # the mask can span one extra KV tile. Adding (stepKv - 1) to
-            # max_kv_len guarantees the upper-bound tile count is correct.
             seqLenQ = self.spec_decoding_packed_mask.shape[
                 1] if self.spec_decoding_packed_mask is not None else 1
-            tile_size_kv = 128
-            tile_size_q = 128
-            num_instances_q = 1
-            num_instances_kv = 2
-            tile_size_kv_per_cta = tile_size_kv * num_instances_kv
-            max_kv_len = seqLenQ + tile_size_kv_per_cta - 1
-            tile_size_q_per_cta = tile_size_q * num_instances_q
-            max_num_custom_mask_tiles_kv = self.compute_max_num_custom_mask_tiles_kv_upper_bound(
-                max_kv_len, 0, tile_size_kv_per_cta)
-            max_num_tiles_q = math.ceil(
-                (seqLenQ * self.num_heads_per_kv) / tile_size_q_per_cta)
-            mask_size = int(self.max_num_requests * max_num_tiles_q *
-                            max_num_custom_mask_tiles_kv * num_instances_q *
-                            num_instances_kv * tile_size_q * tile_size_kv / 32)
+            mask_size = torch.ops.trtllm.spec_dec_tree_custom_mask_capacity(
+                self.max_num_requests, seqLenQ, self.num_heads_per_kv)
             self.spec_decoding_bl_tree_mask = torch.zeros(
                 mask_size,
                 dtype=torch.uint32,
@@ -784,10 +752,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             spec_tree_manager: Optional['SpecTreeManager'] = None, the spec_tree_manager for draft token tree.
         '''
 
-        # Disable spec decoding on Blackwell (sm100+). The trtllmGen FMHA
-        # kernels do not yet support speculative decoding mode.
+        sm = get_sm_version()
         self.is_spec_decoding_enabled = is_spec_decoding_enabled and (
-            not self.is_sm_version_trtllm_gen_kernel(sm=get_sm_version()))
+            not self.is_sm_version_trtllm_gen_kernel(sm=sm)
+            or (is_sm_100f(sm) and is_spec_dec_tree))
 
         # use_spec_decoding is default to true by default, change in runtime by layers / requests
         self.use_spec_decoding = self.is_spec_decoding_enabled
@@ -860,7 +828,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
                 if self.is_sm_version_trtllm_gen_kernel(sm=get_sm_version()):
                     self.spec_decoding_packed_mask[:batch_size].zero_()
-                    self.spec_decoding_packed_mask[:batch_size, :n_dt, :].copy_(
+                    self.spec_decoding_packed_mask[:batch_size, :n_dt, :mask_width].copy_(
                         spec_tree_manager.spec_dec_packed_mask[:batch_size],
                         non_blocking=True)
                 else:
@@ -910,14 +878,22 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                         -1)[:(max_draft_len + 1) * batch_size].copy_(
                             position_offset, non_blocking=True)
                     # packed_mask
-                    dummy_idx = torch.arange(max_draft_len + 1)
-                    spec_decoding_packed_mask = torch.pow(
-                        2, dummy_idx + 1) - 1  # [max_draft_len + 1]
-                    spec_decoding_packed_mask = spec_decoding_packed_mask.repeat(
-                        batch_size)  # [batch_size * (max_draft_len + 1)]
-                    self.spec_decoding_packed_mask.reshape(
-                        -1)[:(max_draft_len + 1) * batch_size].copy_(
-                            spec_decoding_packed_mask, non_blocking=True)
+                    if self.is_sm_version_trtllm_gen_kernel(sm=get_sm_version()):
+                        # Blackwell reads the original 3D tensor with padded row strides.
+                        rows = torch.arange(max_draft_len + 1, device='cuda')
+                        mask = self.spec_decoding_packed_mask[:batch_size, :max_draft_len + 1]
+                        for word in range(mask.shape[-1]):
+                            bits = (rows + 1 - 32 * word).clamp(0, 32)
+                            mask[:, :, word] = (1 << bits) - 1
+                    else:
+                        dummy_idx = torch.arange(max_draft_len + 1)
+                        spec_decoding_packed_mask = torch.pow(
+                            2, dummy_idx + 1) - 1  # [max_draft_len + 1]
+                        spec_decoding_packed_mask = spec_decoding_packed_mask.repeat(
+                            batch_size)  # [batch_size * (max_draft_len + 1)]
+                        self.spec_decoding_packed_mask.reshape(
+                            -1)[:(max_draft_len + 1) * batch_size].copy_(
+                                spec_decoding_packed_mask, non_blocking=True)
                     self.generate_spec_decoding_generation_length(
                         runtime_draft_len=max_draft_len)
 
@@ -1305,7 +1281,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         ]
 
         layer_idx = self.get_local_layer_idx(metadata)
-        if metadata.spec_decoding_bl_tree_mask is not None and layer_idx == 0:
+        if metadata.spec_decoding_bl_tree_mask is not None:
             metadata.spec_decoding_bl_tree_mask.zero_()
 
         if self.print_skip_softmax_stat:
@@ -1337,7 +1313,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                  metadata.max_num_tokens)
 
         helix_active = metadata.helix_position_offsets is not None
-        if _TRTLLM_ENABLE_TRTLLM_GEN_ATTENTION and not helix_active and trtllm_gen.is_supported(
+        # The FlashInfer decode call does not consume the packed tree mask.
+        use_flashinfer = (_TRTLLM_ENABLE_TRTLLM_GEN_ATTENTION and not helix_active
+                          and not (metadata.is_spec_dec_tree and metadata.use_spec_decoding))
+        if use_flashinfer and trtllm_gen.is_supported(
                 q=q,
                 num_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -1635,11 +1614,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self._compute_flash_mla_metadata(metadata)
             metadata._flash_mla_metadata_valid = True
 
-        # Blackwell first_sparse: refresh at layer 0 before kernel launch.
-        layer_idx = self.get_local_layer_idx(metadata)
-        if layer_idx == 0 and (metadata.spec_bl_tree_first_sparse_mask_offset_kv
-                               is not None
-                               and metadata._seq_lens_cuda is not None):
+        # Mask preparation aligns these offsets to the selected layer's KV tile.
+        if (metadata.spec_bl_tree_first_sparse_mask_offset_kv is not None
+                and metadata._seq_lens_cuda is not None):
             metadata.update_blackwell_first_sparse_mask_offset()
 
         self._run(q, k, v, output, output_sf, metadata, forward_args,

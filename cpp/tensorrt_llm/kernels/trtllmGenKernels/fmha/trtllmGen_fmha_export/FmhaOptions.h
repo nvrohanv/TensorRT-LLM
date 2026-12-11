@@ -19,7 +19,7 @@
 #include "KernelTraits.h"
 #include <trtllm/gen/CudaArchDecl.h>
 #include <trtllm/gen/CudaRunner.h>
-#include <trtllm/gen/DtypeUtils.h>
+#include <trtllm/gen/DtypeDecl.h>
 #include <nlohmann/json.hpp>
 #include <cfloat>
 #include <string>
@@ -351,7 +351,7 @@ inline void normalizeFmhaOptions(FmhaOptions& options) {
 
   // These booleans describe the cubin shape. SlidingWindow gets them from L/R. VariableWindow
   // always has per-row left and right bounds in its metadata arrays.
-  if (isAnySlidingWindowMask(options.mMaskType)) {
+  if (isAnySlidingWindowMask(options.mMaskType) || isSlidingWindowCustomMask(options.mMaskType)) {
     options.mHasLeftSlidingBound =
       isVariableWindowMask(options.mMaskType) || (options.mLeftSlidingWindow >= 0);
     options.mHasRightSlidingBound =
@@ -383,6 +383,14 @@ inline void checkFmhaOptions(FmhaOptions const& options,
                        options.mRightSlidingWindow >= 0,
                      "SlidingWindow requires at least one bounded side. "
                      "Use -maskType dense if both sides are meant to be unbounded.");
+  }
+
+  if (isSlidingWindowCustomMask(options.mMaskType)) {
+    TLLM_CHECK_ERROR(!isContextKernel(options.mFmhaKernelType),
+                     "SlidingWindowCustom requires a generation kernel.");
+    TLLM_CHECK_ERROR(options.mLeftSlidingWindow >= 0 && options.mRightSlidingWindow == 0 &&
+                       options.mChunkedAttentionSize == 0,
+                     "SlidingWindowCustom requires a causal sliding window without chunked attention.");
   }
 
   // VariableWindow extra constraints.
@@ -575,7 +583,8 @@ inline void checkFmhaOptions(FmhaOptions const& options,
                      "headDimV must be divisible by the output SF group size");
     TLLM_CHECK_ERROR(hiddenDim % numEltsPerSf == 0,
                      "hiddenDim must be divisible by the output SF group size");
-    TLLM_CHECK_ERROR((hiddenDim / numEltsPerSf) % tg::SfUtils::Layout128x4::NumColsPerSfBlock == 0,
+    constexpr int32_t numColsPerSfBlock = 4; // 128x4 interleaved scale-factor layout.
+    TLLM_CHECK_ERROR((hiddenDim / numEltsPerSf) % numColsPerSfBlock == 0,
                      "Current hiddenDim is not compatible with interleaved SF layout");
   }
 
